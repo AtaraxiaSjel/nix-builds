@@ -62,6 +62,21 @@
         pkgs = import nixpkgs { inherit system; };
         inherit (pkgs.lib) callPackageWith;
 
+        # niks3's default retry window is only a few seconds. CI pushes can
+        # hit a transient S3/nginx error, so give them a longer window and
+        # keep the number of parallel part uploads modest.
+        niks3Ci = pkgs.writeShellScriptBin "niks3" ''
+          set -euo pipefail
+          if [ "''${1:-}" = "push" ]; then
+            shift
+            exec ${pkgs.niks3}/bin/niks3 push \
+              --retry-timeout 10m \
+              --max-concurrent-uploads 8 \
+              "$@"
+          fi
+          exec ${pkgs.niks3}/bin/niks3 "$@"
+        '';
+
         # The module set for a CachyOS kernel, mirroring upstream's
         # kernel-cachyos/packages.nix: `linuxKernel.packagesFor` extended
         # with CachyOS's zfs fork, then wrapped by `kernelModuleLLVMOverride`
@@ -214,10 +229,10 @@
         inherit packages legacyPackages;
 
         devShells.default = pkgs.mkShellNoCC {
-          packages = with pkgs; [
-            jq
-            niks3
-            nix-fast-build
+          packages = [
+            pkgs.jq
+            pkgs.nix-fast-build
+            niks3Ci
           ];
         };
       }
@@ -232,7 +247,7 @@
         # it via mapAttrs/removeAttrs) makes the consumer's stdenv booter
         # recurse infinitely.
         default = final: prev: {
-          inherit (self.legacyPackages.${final.stdenv.hostPlatform.system})
+          inherit (self.legacyPackages.${prev.stdenv.hostPlatform.system})
             arkivist
             cachyosKernels
             cadence

@@ -6,13 +6,21 @@ This streamlines the process of maintaining pre-built packages that can be quick
 
 ## Branches
 
-- `dev` (default): main development branch.
-- `release`: updated only by CI, **if and only if all packages built successfully** for the pinned `flake.lock`. If a build fails, `release` retains the last known-good lock. Manual runs (`workflow_dispatch`) on `dev` without a `packages` input act the same way: full package set, release gate applies. Runs with a `packages` subset are for retries only and never touch `release`.
+- `dev` (default): main development branch. It is not protected; commits that do not change `flake.*` (workflow/docs PRs) do not trigger the build. It can therefore contain commits that have not yet been verified by the full package build.
+- `release`: updated only by CI, **if and only if all packages built successfully and their full closures were verified in niks3**. If a build or verification fails, `release` retains the last known-good lock. Manual runs (`workflow_dispatch`) on `dev` without a `packages` input act the same way: full package set, release gate applies. Runs with a `packages` subset are for retries only and never touch `release`.
 
 Pipeline (GitHub Actions):
 
-1. `update-flake.yml` — once a week: bumps `flake.lock`, opens an auto-merge PR.
-2. `build.yml` — on every push that changes `flake.*`: builds `packages.*`, one package per runner (matrix), pushing to Cachix, niks3 (read + write) and FlakeHub Cache as each build finishes, so an interrupted run loses at most one in-flight build and other runs skip already-cached packages. On success it force-updates the `release` branch; on failure it sends a Telegram notification instead. Manual runs (`workflow_dispatch`) can restrict the build to a comma-separated `packages` subset (retries; no release update) — leaving it empty gives a full build that can also update `release` when run on `dev`.
+1. `update-flake.yml` — once a week: bumps `flake.lock`, pushes the update branch, and opens the PR.
+2. `build.yml` — on every push that changes `flake.*`: builds `packages.*`, one package per runner (matrix), pushing to Cachix (and best-effort to niks3 as each build finishes). A single `publish-niks3` job then backfills anything missing from Cachix, verifies every selected output's full closure and signature in niks3, and no-op-pushes existing closures to refresh their GC age. On success it force-updates the `release` branch on `dev`; on failure it sends a Telegram notification instead. Manual runs (`workflow_dispatch`) can restrict the build to a comma-separated `packages` subset (retries; no release update) — leaving it empty gives a full build that can also update `release` when run on `dev`.
+3. `merge-update.yml` — after the build of the update branch succeeds, merges the PR with the GitHub App token (so the push to `dev` triggers `build.yml`) and dispatches the `dev` run if that push event did not arrive. The `dev` run re-verifies caches/niks3 for the merged commit and is what advances `release`.
+
+## Caching and retention
+
+- **Cachix (`ataraxia-builds`)** is the read/write build cache used by the runners. **niks3** (`https://nix-cache.ataraxiadev.com`) is the self-hosted S3 cache and the release gate.
+- niks3 garbage-collects closures older than **45 days**. A `niks3 push` of a closure that already exists still calls `/api/closures/exists`, which updates the closure's `updated_at` (debounced to once per 10 minutes). This is what refreshes the 45-day clock; **pulls do not**.
+- `publish-niks3` runs on every build and no-op-pushes all selected outputs, so the weekly build refreshes the retention window without re-uploading data. If a `flake.lock` does not change for more than 45 days, its closures can expire; use `niks3 pins create` / `niks3 push --pin` for permanent retention.
+- The `release` branch is the stable ref for consumers; `dev` is the integration branch and may move ahead of the last verified lock.
 
 ## Release-pinned inputs
 

@@ -12,8 +12,9 @@ Discovers the pinned inputs via `nix flake metadata --json` and bumps each:
 
 * git inputs on Forgejo/Gitea
                       url = "git+https://forge/owner/repo?ref=refs/tags/v1.2.3"
-                      -> to the repo's newest tag (Forgejo allows tag-only
-                         "releases", so the tag list is the source of truth)
+                      -> to the repo's newest stable numeric tag (Forgejo
+                         allows tag-only "releases", so the tag list is the
+                         source of truth; prerelease/text tags are ignored)
 
 Pins that turn out to be branches (e.g. nix-cachyos-kernel's "?ref=release")
 are left alone.
@@ -60,20 +61,44 @@ def github_ref_is_tag(owner: str, repo: str, ref: str) -> bool:
 
 
 def forgejo_tags(origin: str, owner_repo: str) -> list[str]:
-    """All tag names of a Forgejo/Gitea repository, via its public API."""
-    url = f"{origin}/api/v1/repos/{owner_repo}/tags?limit=100"
-    with urllib.request.urlopen(url, timeout=30) as response:
-        return [tag["name"] for tag in json.load(response)]
+    """All tag names of a Forgejo/Gitea repository, via its public API.
+
+    The API paginates; a single `?limit=100` request silently misses tags
+    once a repository has more than the server-side page cap.
+    """
+    tags: list[str] = []
+    page = 1
+    # Stay below common server limits (Gitea/Forgejo often cap at 50).
+    per_page = 50
+    while True:
+        url = f"{origin}/api/v1/repos/{owner_repo}/tags?limit={per_page}&page={page}"
+        with urllib.request.urlopen(url, timeout=30) as response:
+            batch = json.load(response)
+        if not batch:
+            break
+        tags.extend(tag["name"] for tag in batch)
+        if len(batch) < per_page:
+            break
+        page += 1
+        if page > 1000:
+            raise RuntimeError(f"{owner_repo}: too many tag pages")
+    return tags
 
 
-def semver_key(tag: str) -> tuple[int, ...]:
-    """Sort key for common version tags (v1.2.3, 0.2.0, ...). Tags that do
-    not parse numerically sort *after* every versioned tag."""
-    parts = tag.removeprefix("v").split(".")
-    try:
-        return tuple(int(part) for part in parts)
-    except ValueError:
-        return (0,)
+_VERSION_TAG_RE = re.compile(r"^v?(\d+(?:\.\d+)*)$")
+
+
+def semver_key(tag: str) -> tuple[int, ...] | None:
+    """Sort key for stable numeric version tags (v1.2.3, 0.2.0, ...).
+
+    Prerelease/text tags (v1.0.0-rc1, latest, ...) return None and are
+    ignored when choosing the newest tag. This deliberately avoids picking a
+    prerelease or an arbitrary text tag as the "latest" release.
+    """
+    match = _VERSION_TAG_RE.fullmatch(tag)
+    if match is None:
+        return None
+    return tuple(int(part) for part in match.group(1).split("."))
 
 
 # ---------------------------------------------------------------------------
@@ -104,7 +129,13 @@ def resolve_forgejo(name: str, url: str, ref: str) -> str | None:
         # Either a branch ref or the tag vanished; both mean "not a pin".
         info(f"{name}: ref '{ref}' is not a tag (branch?), skipping")
         return None
-    return "refs/tags/" + max(tags, key=semver_key)
+    versioned = [
+        (key, tag) for tag in tags if (key := semver_key(tag)) is not None
+    ]
+    if not versioned:
+        info(f"{name}: no numeric version tags in {owner_repo}, skipping")
+        return None
+    return "refs/tags/" + max(versioned, key=lambda item: item[0])[1]
 
 
 # ---------------------------------------------------------------------------
@@ -112,14 +143,8 @@ def resolve_forgejo(name: str, url: str, ref: str) -> str | None:
 # ---------------------------------------------------------------------------
 
 
-def find_input_url(text: str, name: str) -> str | None:
-    """Return the `url = "..."` value of the given input, or None."""
-    # Style 1: <name>.url = "..."
-    one_line = re.search(rf'(?m)^\s*{re.escape(name)}\.url\s*=\s*"([^"]+)"', text)
-    if one_line:
-        return one_line.group(1)
-
-    # Style 2: <name> = { ... url = "..."; ... }
+def input_block_span(text: str, name: str) -> tuple[int, int] | None:
+    """Span of `<name> = { ... }`, or None if that style is not used."""
     block = re.search(rf"(?m)^\s*{re.escape(name)}\s*=\s*\{{", text)
     if not block:
         return None
@@ -140,18 +165,54 @@ def find_input_url(text: str, name: str) -> str | None:
         elif ch == "}":
             depth -= 1
             if depth == 0:
-                break
+                return block.start(), i + 1
         i += 1
-    url = re.search(r'(?m)^\s*url\s*=\s*"([^"]+)"', text[block.end() : i])
+    return None
+
+
+def find_input_url(text: str, name: str) -> str | None:
+    """Return the `url = "..."` value of the given input, or None."""
+    # Style 1: <name>.url = "..."
+    one_line = re.search(rf'(?m)^\s*{re.escape(name)}\.url\s*=\s*"([^"]+)"', text)
+    if one_line:
+        return one_line.group(1)
+
+    # Style 2: <name> = { ... url = "..."; ... }
+    span = input_block_span(text, name)
+    if span is None:
+        return None
+    start, end = span
+    # `url` may be on the same line as `{` or after another attribute on that
+    # line; don't require it to start a line. The preceding character check
+    # avoids matching nested `inputs.something.url` attributes.
+    url = re.search(
+        r'(?:^|[\s{;])url\s*=\s*"([^"]+)"',
+        text[start:end],
+        re.MULTILINE,
+    )
     return url.group(1) if url else None
 
 
 def rewrite_pin(text: str, name: str, old_url: str, new_url: str) -> str:
     """Replace only the url occurrence that belongs to this input."""
-    pattern = re.compile(r'(?m)^(\s*url\s*=\s*)"' + re.escape(old_url) + r'"')
-    text, n = pattern.subn(lambda m: f'{m.group(1)}"{new_url}"', text, count=1)
-    if n == 1:
-        return text
+    # Style 2: replace within the input's own block, so an identical URL in
+    # another input cannot be rewritten by mistake.
+    span = input_block_span(text, name)
+    if span is not None:
+        start, end = span
+        segment = text[start:end]
+        # `url` may be on the same line as `{` or after another attribute on
+        # that line. The preceding-character check avoids matching nested
+        # `inputs.something.url` attributes.
+        pattern = re.compile(
+            r'(^|[\s{;])url\s*=\s*"' + re.escape(old_url) + r'"',
+            re.MULTILINE,
+        )
+        segment, n = pattern.subn(
+            lambda m: f'{m.group(1)}url = "{new_url}"', segment, count=1
+        )
+        if n == 1:
+            return text[:start] + segment + text[end:]
 
     # Style 1 (`name.url = "..."`) - replace the whole assignment.
     pattern = re.compile(
@@ -203,7 +264,17 @@ def main() -> int:
         # normalize refs (e.g. "v1.2.3" -> "refs/tags/v1.2.3") so we never
         # assume the ref value matches the metadata one.
         url = find_input_url(text, name)
-        old_ref = url.split("?ref=", 1)[1].split("&", 1)[0]
+        if url is None:
+            info(f"{name}: could not locate its url in {flake_nix_path}, skipping")
+            continue
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)
+        refs = query.get("ref")
+        if not refs:
+            # e.g. github:owner/repo/v1.2.3 (slash syntax). The script would
+            # otherwise crash with IndexError; leave it untouched and report.
+            info(f"{name}: url has no ?ref= parameter, skipping: {url}")
+            continue
+        old_ref = refs[0]
         if old_ref == new_ref:
             info(f"{name}: already at {old_ref}")
             continue

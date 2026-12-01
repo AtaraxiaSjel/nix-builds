@@ -1,0 +1,118 @@
+name: "Merge verified flake update"
+
+on:
+  workflow_run:
+    workflows: ["Build flake packages"]
+    types: [completed]
+
+permissions:
+  contents: read
+  pull-requests: read
+  actions: write
+
+jobs:
+  merge:
+    name: "Merge update PR"
+    # Only the successful push run of the auto-update branch is a merge gate.
+    # The run conclusion covers the matrix builds and publish-niks3.
+    if: >-
+      github.event.workflow_run.event == 'push' &&
+      github.event.workflow_run.head_branch == 'update_flake_lock_action' &&
+      github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Generate GitHub App token
+        uses: actions/create-github-app-token@v3
+        id: get-token
+        with:
+          # `app-id` is still accepted by v3, but is deprecated in favour of
+          # `client-id`; the repository stores the numeric app id in APP_ID.
+          app-id: ${{ vars.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+      - name: Merge PR and verify dev run
+        env:
+          GH_TOKEN: ${{ steps.get-token.outputs.token }}
+          GH_READ_TOKEN: ${{ github.token }}
+          BRANCH: update_flake_lock_action
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+
+          # Qualify the branch with the owner: this repository is public, and
+          # a fork PR with the same branch name must not shadow ours.
+          PR_NUM="$(GH_TOKEN="$GH_READ_TOKEN" gh pr list \
+            --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" --state open \
+            --json number --jq '.[0].number // empty')"
+          if [[ -z "$PR_NUM" ]]; then
+            echo "::warning::no open PR for $BRANCH; nothing to merge"
+            exit 0
+          fi
+
+          # A force-push to the update branch starts a new build while an old
+          # one may still be finishing. Only merge if the completed run is for
+          # the current PR head.
+          PR_JSON="$(GH_TOKEN="$GH_READ_TOKEN" gh pr view "$PR_NUM" \
+            --json headRefOid,headRepositoryOwner)"
+          PR_HEAD="$(jq -r '.headRefOid // empty' <<<"$PR_JSON")"
+          PR_HEAD_OWNER="$(jq -r '.headRepositoryOwner.login // empty' <<<"$PR_JSON")"
+          if [[ "$PR_HEAD_OWNER" != "$GITHUB_REPOSITORY_OWNER" ]]; then
+            echo "::error::refusing to merge PR #$PR_NUM from owner '$PR_HEAD_OWNER' (expected '$GITHUB_REPOSITORY_OWNER')"
+            exit 1
+          fi
+          if [[ "$PR_HEAD" != "$RUN_SHA" ]]; then
+            echo "::warning::build run is for $RUN_SHA, PR head is $PR_HEAD; skipping stale run"
+            exit 0
+          fi
+
+          # App token, not GITHUB_TOKEN: the resulting push to dev must trigger
+          # build.yml (pushes made with GITHUB_TOKEN do not).
+          gh pr merge "$PR_NUM" --rebase
+
+          # The merge normally triggers build.yml on dev. If the push event is
+          # suppressed for any reason, dispatch a full-set run explicitly so
+          # the release branch still gets its niks3 verification.
+          DEV_SHA="$(GH_TOKEN="$GH_READ_TOKEN" gh api \
+            "repos/${GITHUB_REPOSITORY}/git/ref/heads/dev" --jq .object.sha)"
+          DEV_RUN=""
+          for _ in $(seq 1 6); do
+            DEV_RUN="$(GH_TOKEN="$GH_READ_TOKEN" gh run list \
+              --workflow build.yml --commit "$DEV_SHA" --event push --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')"
+            [[ -n "$DEV_RUN" ]] && break
+            sleep 10
+          done
+          if [[ -z "$DEV_RUN" ]]; then
+            echo "::warning::no dev push run after merge; dispatching build.yml on dev"
+            GH_TOKEN="$GH_READ_TOKEN" gh workflow run build.yml --ref dev
+          fi
+      - name: Notify Telegram on failure
+        if: failure()
+        env:
+          TG_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TG_CHAT: ${{ secrets.TELEGRAM_CHAT_ID }}
+          RUN_SHA: ${{ github.event.workflow_run.head_sha }}
+          BUILD_RUN_URL: ${{ github.event.workflow_run.html_url }}
+        run: |
+          # This workflow is the only place that merges the update PR. A
+          # conflict or App-permission failure here must not be silent.
+          if [[ -z "${TG_TOKEN//[[:space:]]/}" ]]; then
+            echo "::warning::TELEGRAM_BOT_TOKEN is empty, skipping Telegram notify."
+            exit 0
+          fi
+          if [[ -z "${TG_CHAT//[[:space:]]/}" ]]; then
+            echo "::warning::TELEGRAM_CHAT_ID is empty, skipping Telegram notify."
+            exit 0
+          fi
+          MSG="⚠️ nix-builds merge-update failed for ${RUN_SHA::7}; release not advanced by this run. Merge run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}; build run: ${BUILD_RUN_URL}"
+          HTTP_CODE="$(curl -sS -o /tmp/tg-response.txt -w '%{http_code}' -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TG_CHAT}" \
+            --data-urlencode "text=${MSG}" \
+            --data-urlencode "disable_notification=true" || echo "curl-failed")"
+          echo "Telegram HTTP code: $HTTP_CODE"
+          head -c 1000 /tmp/tg-response.txt 2>/dev/null; echo
+          if [[ "$HTTP_CODE" != "200" ]]; then
+            echo "::warning::Telegram notify failed with HTTP $HTTP_CODE (see body above). Check TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID."
+          fi

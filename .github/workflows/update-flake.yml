@@ -4,28 +4,31 @@ on:
   workflow_dispatch:
   # Once a week (Sunday 06:24 UTC): bump flake.lock (kernel and other custom
   # inputs) *and* the release-tag pins in flake.nix (`?ref=` values).
-  # The build workflow then runs on the merged commit and only advances
-  # the `release` branch if every package built successfully.
+  # This workflow only pushes the update branch and opens the PR. The build
+  # runs on that branch; merge-update.yml merges the PR only if the build
+  # succeeds. The App-token merge then triggers build.yml on dev, which
+  # verifies niks3 and only then advances the `release` branch.
   schedule:
     - cron: "24 6 * * 0"
 
 permissions:
-  contents: write
-  pull-requests: write
-  # Required by Determinate Nix to authenticate with FlakeHub
-  # (see Determinatesystems/determinate-nix-action README).
-  id-token: write
+  contents: read
 
 jobs:
   nix-flake-update:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Generate GitHub App token
-        uses: navikt/github-app-token-generator@v1
+        uses: actions/create-github-app-token@v3
         id: get-token
         with:
+          # `app-id` is still accepted by v3, but is deprecated in favour of
+          # `client-id`; the repository stores the numeric app id in APP_ID.
           app-id: ${{ vars.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
       - name: Checkout repository
         uses: actions/checkout@v7
         with:
@@ -36,6 +39,7 @@ jobs:
         id: tags
         env:
           GH_TOKEN: ${{ steps.get-token.outputs.token }}
+          NIX_CONFIG: "access-tokens = github.com=${{ steps.get-token.outputs.token }}"
         run: |
           set -euo pipefail
           # Bump every input pinned to a release tag in flake.nix. The script
@@ -48,13 +52,15 @@ jobs:
           echo "changed=${CHANGED}" >> "$GITHUB_OUTPUT"
       - name: Update flake.lock
         env:
-          NIX_CONFIG: "access-tokens = github.com = ${{ steps.get-token.outputs.token }}"
+          NIX_CONFIG: "access-tokens = github.com=${{ steps.get-token.outputs.token }}"
         run: nix flake update
       - name: Commit and push
+        id: push
         run: |
           set -euo pipefail
           if git diff --quiet && git diff --cached --quiet; then
             echo "No changes to lock or pins."
+            echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
           git config user.name "AtaraxiaSjel (bot)"
@@ -74,25 +80,39 @@ jobs:
           fi
           # Reuse the same PR branch from previous runs if present
           git push --force origin "$BRANCH"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
           echo "branch=${BRANCH}" >> "$GITHUB_ENV"
           if [[ -n "${{ steps.tags.outputs.changed }}" ]]; then
             echo "tag-note= (release tags: ${{ steps.tags.outputs.changed }})" >> "$GITHUB_ENV"
           else
             echo "tag-note=" >> "$GITHUB_ENV"
           fi
-      - name: Create PR and enable auto-merge
+      - name: Create or update PR
+        if: steps.push.outputs.changed == 'true'
         run: |
-          set -e
-          PR_NUM="$(gh pr list --head "$BRANCH" --json number --jq '.[0].number')"
+          set -euo pipefail
+          # Qualify the head branch with the owner so a fork PR with the same
+          # branch name cannot shadow the bot's PR.
+          PR_NUM="$(gh pr list --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
+            --state open --json number --jq '.[0].number // empty')"
+          TITLE="chore(flake): bump inputs${TAG_NOTE}"
+          BODY="Auto-generated flake.lock + release-tag bump. The build must pass before this PR is merged; merge-update.yml merges it only after a successful branch build, and the release branch is updated only after niks3 is verified on dev."
           if [[ -z "$PR_NUM" ]]; then
-            PR_NUM="$(gh pr create --head "$BRANCH" \
+            gh pr create --head "$BRANCH" \
               --assignee AtaraxiaSjel \
-              --title "chore(flake): bump inputs${TAG_NOTE}" \
-              --body "Auto-generated flake.lock + release-tag bump. Release branch is updated only if the build passes.")"
+              --title "$TITLE" \
+              --body "$BODY"
+          else
+            # The branch is force-pushed every week; keep the tag list in the
+            # title/body in sync instead of leaving the previous week's text.
+            gh pr edit "$PR_NUM" --title "$TITLE" --body "$BODY"
           fi
-          gh pr merge --auto --rebase "$PR_NUM"
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Use the App token (not GITHUB_TOKEN): the App already has
+          # Contents: RW and Pull requests: RW, and this avoids depending on
+          # the "Allow GitHub Actions to create and approve pull requests"
+          # repository setting.
+          GH_TOKEN: ${{ steps.get-token.outputs.token }}
       - name: Notify Telegram on failure
         if: failure()
         env:

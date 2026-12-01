@@ -12,8 +12,7 @@ on:
         default: ""
 
 permissions:
-  contents: write
-  id-token: write
+  contents: read
 
 # Queue instead of cancel: a killed run would lose in-flight kernel builds.
 concurrency:
@@ -25,6 +24,8 @@ jobs:
     # Evaluation only: cheap, no caches/disk-space steps needed.
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    env:
+      NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
     outputs:
       packages: ${{ steps.select.outputs.packages }}
       full_set: ${{ steps.select.outputs.full_set }}
@@ -82,6 +83,11 @@ jobs:
         package: ${{ fromJSON(needs.matrix.outputs.packages) }}
     env:
       NIKS3_SERVER_URL: "https://nix-cache.ataraxiadev.com"
+      NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
+      # niks3 uploads go through nginx to Garage on s3.ataraxiadev.com. Go's
+      # HTTP/2 client sporadically fails large parallel PUTs there with
+      # PROTOCOL_ERROR; HTTP/1.1 is what S3 clients use in practice.
+      GODEBUG: "http2client=0"
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@v2
@@ -90,15 +96,13 @@ jobs:
           docker-images: true
           dotnet: true
           haskell: true
-          large-packages: false
+          large-packages: true
           preinstalled-runtimes: false
           swap-storage: false
       - name: Checkout repository
         uses: actions/checkout@v7
       - name: Install nix
         uses: DeterminateSystems/determinate-nix-action@v3
-      - name: Setup flakehub cache
-        uses: DeterminateSystems/flakehub-cache-action@v3
       - name: Setup Cachix
         uses: cachix/cachix-action@v17
         with:
@@ -107,42 +111,43 @@ jobs:
       - name: Add niks3 as pull cache
         run: |
           set -euo pipefail
-          CFG="$(curl -fsS --max-time 30 "$NIKS3_SERVER_URL/api/cache-config")"
+          # The read cache is an optimisation; a temporarily unavailable
+          # niks3 must not prevent building. The authoritative niks3 step is
+          # publish-niks3, which will fail loudly if niks3 is really down.
+          if ! CFG="$(curl -fsS --max-time 30 "$NIKS3_SERVER_URL/api/cache-config")"; then
+            echo "::warning::niks3 cache config is unavailable; continuing without the niks3 pull cache"
+            exit 0
+          fi
           SUBSTITUTER="$(jq -r '.substituter_url // empty' <<<"$CFG")"
-          PUBLIC_KEYS="$(jq -r '.public_keys | join(" ")' <<<"$CFG")"
+          PUBLIC_KEYS="$(jq -r '(.public_keys // []) | join(" ")' <<<"$CFG")"
           if [[ -z "$SUBSTITUTER" ]]; then
             echo "::warning::niks3 does not expose a read path, skipping pull config"
             exit 0
           fi
+          if [[ -z "$PUBLIC_KEYS" ]]; then
+            echo "::warning::niks3 returned no public keys, skipping pull config"
+            exit 0
+          fi
+          # Preserve the job-level NIX_CONFIG (access-tokens); a bare
+          # NIX_CONFIG<<EOF assignment here would replace it for all
+          # following steps and silently drop GitHub authentication.
           {
             echo "NIX_CONFIG<<EOF"
+            echo "$NIX_CONFIG"
             echo "extra-substituters = $SUBSTITUTER"
             echo "extra-trusted-public-keys = $PUBLIC_KEYS"
             echo "EOF"
           } >> "$GITHUB_ENV"
-      - name: Install and setup direnv
-        run: |
-          # install.direnv.net occasionally answers 403 (rate limiting /
-          # CDN hiccups), so retry the installer a few times before giving up.
-          ATTEMPT=1
-          MAX_ATTEMPTS=5
-          until curl -sfL https://direnv.net/install.sh | bash; do
-            if [[ "$ATTEMPT" -ge "$MAX_ATTEMPTS" ]]; then
-              echo "::error::direnv install failed after $MAX_ATTEMPTS attempts"
-              exit 1
-            fi
-            WAIT=$((ATTEMPT * 5))
-            echo "::warning::direnv install failed (attempt $ATTEMPT/$MAX_ATTEMPTS), retrying in ${WAIT}s"
-            sleep "$WAIT"
-            ATTEMPT=$((ATTEMPT + 1))
-          done
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          direnv allow .
-          direnv export gha >> "$GITHUB_ENV"
       - name: Build package
         id: build
+        # nix-fast-build treats a failed cache upload as a failed job. niks3
+        # pushes are best-effort here; the publish-niks3 job below is the
+        # authoritative backfill + verification step. Genuine eval/build
+        # errors still fail the job in "Fail on non-niks3 errors".
+        continue-on-error: true
         env:
           NIKS3_API_TOKEN: ${{ secrets.NIKS3_API_TOKEN }}
+          PACKAGE: ${{ matrix.package }}
         run: |
           set -euo pipefail
           NIKS3_EXTRA=()
@@ -155,28 +160,103 @@ jobs:
             # toplevel outputs) as soon as each build finishes, so a 6h
             # timeout loses at most the currently-building derivation.
             NIKS3_EXTRA=(--niks3-server "$NIKS3_SERVER_URL" --push-build-closure)
-            echo "niks3 push enabled"
+            echo "niks3 push enabled (best effort)"
           else
-            echo "::warning::NIKS3_API_TOKEN is empty, pushing only to Cachix and FlakeHub cache. Set it in Settings → Secrets → Actions."
+            echo "::warning::NIKS3_API_TOKEN is empty; pushing only to Cachix. publish-niks3 will fail."
           fi
-          nix-fast-build --skip-cached --no-nom "${NIKS3_EXTRA[@]}" \
-            --flake ".#packages.$(nix eval --raw --impure --expr 'builtins.currentSystem').${{ matrix.package }}" \
+          cat > "$RUNNER_TEMP/build-package.sh" <<'EOF'
+          set -euo pipefail
+          nix-fast-build --skip-cached --no-nom "$@" \
+            --flake ".#packages.$(nix eval --raw --impure --expr "builtins.currentSystem").${PACKAGE}" \
             --result-file build.json --result-format json
-      - name: Print failed builds (if any)
-        if: failure()
-        run: jq '.results[] | select(.success != true)' build.json
+          EOF
+          nix develop --command bash "$RUNNER_TEMP/build-package.sh" "${NIKS3_EXTRA[@]}"
+      - name: Print failed results (if any)
+        if: steps.build.outcome == 'failure'
+        run: |
+          if [[ -f build.json ]]; then
+            jq '.results[] | select(.success != true)' build.json || true
+          else
+            echo "build.json not found"
+          fi
+      - name: Fail on non-niks3 errors
+        if: steps.build.outcome == 'failure'
+        run: |
+          set -euo pipefail
+          if [[ ! -f build.json ]]; then
+            echo "::error::nix-fast-build failed before producing build.json"
+            exit 1
+          fi
+          BAD="$(jq -r '.results[] | select(.success != true and .type != "NIKS3") | "\(.type) \(.attr): \(.error // "")"' build.json)"
+          if [[ -n "$BAD" ]]; then
+            echo "::error::build/eval failures other than niks3:"
+            printf '%s\n' "$BAD"
+            exit 1
+          fi
+          echo "::warning::only niks3 upload failures; publish-niks3 will backfill and verify"
+
+  publish-niks3:
+    name: "Publish and verify niks3"
+    needs: [matrix, build]
+    # The authoritative niks3 step: it runs even when every package was a
+    # cache hit (the matrix skipped building), backfills anything missing from
+    # Cachix, verifies full closures, and touches existing closures so their
+    # 45-day GC clock is refreshed.
+    runs-on: ubuntu-latest
+    # Substituting the first few closures and verifying every path
+    # is slower than a cache-hit run; keep some headroom.
+    timeout-minutes: 180
+    env:
+      NIKS3_SERVER_URL: "https://nix-cache.ataraxiadev.com"
+      CACHIX_PUBLIC_KEY: "ataraxia-builds.cachix.org-1:TlyNIeTzx4a3Zh3ZCSF10u3O0wLbB31aL2h8xHudDRg="
+      NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
+      GODEBUG: "http2client=0"
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v2
+        with:
+          android: true
+          docker-images: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          preinstalled-runtimes: false
+          swap-storage: false
+      - name: Checkout repository
+        uses: actions/checkout@v7
+      - name: Install nix
+        uses: DeterminateSystems/determinate-nix-action@v3
+      - name: Publish to niks3
+        env:
+          NIKS3_API_TOKEN: ${{ secrets.NIKS3_API_TOKEN }}
+          PACKAGES: ${{ needs.matrix.outputs.packages }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${NIKS3_API_TOKEN//[[:space:]]/}" ]]; then
+            echo "::error::NIKS3_API_TOKEN is empty"
+            exit 1
+          fi
+          printf '%s' "$NIKS3_API_TOKEN" > "$RUNNER_TEMP/niks3-auth-token"
+          chmod 600 "$RUNNER_TEMP/niks3-auth-token"
+          export NIKS3_AUTH_TOKEN_FILE="$RUNNER_TEMP/niks3-auth-token"
+          nix develop --command bash .github/scripts/publish-niks3.sh "$PACKAGES"
 
   push-release:
     name: "Push release branch"
-    needs: [matrix, build]
-    # Release = last flake.lock for which every package built successfully.
-    # A failed run must never advance the release branch. The gate only
-    # promotes locks verified by full-set runs: a push to dev (empty
-    # `packages` input, so the whole set builds), or the equivalent manual
-    # run (workflow_dispatch on dev, `packages` left empty).
+    needs: [matrix, build, publish-niks3, ci-success]
+    permissions:
+      contents: write
+    # Release = last flake.lock for which every package built successfully
+    # *and* whose full closures are verified in niks3. A failed run must never
+    # advance the release branch. The gate only promotes locks verified by
+    # full-set runs: a push to dev (empty `packages` input, so the whole set
+    # builds), or the equivalent manual run (workflow_dispatch on dev,
+    # `packages` left empty).
     if: >-
       needs.build.result == 'success' &&
       needs.matrix.result == 'success' &&
+      needs.publish-niks3.result == 'success' &&
+      needs.ci-success.result == 'success' &&
       github.ref == 'refs/heads/dev' &&
       (github.event_name == 'push' || needs.matrix.outputs.full_set == 'true')
     runs-on: ubuntu-latest
@@ -189,9 +269,24 @@ jobs:
       - name: Push release branch
         run: git push --force origin HEAD:refs/heads/release
 
+  ci-success:
+    name: "CI success"
+    needs: [matrix, build, publish-niks3]
+    # Single status check for a future dev ruleset, if one is added.
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check required jobs
+        run: |
+          set -euo pipefail
+          [[ "${{ needs.matrix.result }}" == "success" ]]
+          [[ "${{ needs.build.result }}" == "success" ]]
+          [[ "${{ needs.publish-niks3.result }}" == "success" ]]
+
   notify:
     name: "Notify Telegram on failure"
-    needs: [build, push-release]
+    needs: [matrix, build, publish-niks3, ci-success, push-release]
     # Notify must never fail the job itself.
     if: failure()
     runs-on: ubuntu-latest
