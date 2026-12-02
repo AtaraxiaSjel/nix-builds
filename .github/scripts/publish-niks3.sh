@@ -35,10 +35,28 @@ if [[ -z "$public_keys" ]]; then
   exit 1
 fi
 
+# `arkivist` (and potentially other wrappers) contains a reference to its own
+# store path. Nix's `nix path-info --store <binary-cache>` and
+# `nix store verify --store <binary-cache>` report such a path as invalid,
+# even though the read proxy can serve it and `nix build` can substitute it.
+# Use the consumer-facing operation as the fallback: substitute from niks3
+# only (no Cachix/cache.nixos.org), with nothing built locally.
+substitute_from_niks3() {
+  local out="$1"
+  nix build --no-link --max-jobs 0 \
+    --option substituters "$substituter" \
+    --option trusted-public-keys "$public_keys" \
+    "$out"
+}
+
 present=()
 missing=()
 for out in "${outs[@]}"; do
   if nix path-info -r --store "$substituter" "$out" >/dev/null 2>&1; then
+    present+=("$out")
+  elif substitute_from_niks3 "$out"; then
+    # Self-referential path that path-info cannot express; the successful
+    # substitution from niks3 is the stronger check.
     present+=("$out")
   else
     missing+=("$out")
@@ -109,6 +127,11 @@ all_paths=()
 failed=()
 for out in "${outs[@]}"; do
   if ! closure="$(nix path-info -r --store "$substituter" "$out")"; then
+    if substitute_from_niks3 "$out"; then
+      # Self-referential path; the successful substitution from niks3
+      # verifies the full closure without relying on the broken path-info.
+      continue
+    fi
     failed+=("$out")
     continue
   fi
@@ -128,9 +151,12 @@ if ! printf '%s\n' "${all_paths[@]}" | sort -u | \
   echo "::warning::aggregate closure verification failed; locating affected outputs" >&2
   failed=()
   for out in "${outs[@]}"; do
-    if ! nix path-info -r --store "$substituter" "$out" >/dev/null || \
-      ! nix store verify -r --store "$substituter" \
+    if nix path-info -r --store "$substituter" "$out" >/dev/null; then
+      if ! nix store verify -r --store "$substituter" \
         --trusted-public-keys "$public_keys" "$out"; then
+        failed+=("$out")
+      fi
+    elif ! substitute_from_niks3 "$out"; then
       failed+=("$out")
     fi
   done
@@ -140,9 +166,12 @@ if ((${#failed[@]})); then
   echo "::warning::re-backfilling ${#failed[@]} closure(s) that failed verification"
   backfill "${failed[@]}"
   for out in "${failed[@]}"; do
-    nix path-info -r --store "$substituter" "$out" >/dev/null
-    nix store verify -r --store "$substituter" \
-      --trusted-public-keys "$public_keys" "$out"
+    if nix path-info -r --store "$substituter" "$out" >/dev/null; then
+      nix store verify -r --store "$substituter" \
+        --trusted-public-keys "$public_keys" "$out"
+    else
+      substitute_from_niks3 "$out"
+    fi
   done
 fi
 
