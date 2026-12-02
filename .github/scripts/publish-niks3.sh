@@ -48,8 +48,20 @@ done
 echo "niks3: ${#present[@]} closure(s) present, ${#missing[@]} missing (of ${#outs[@]})"
 
 if ((${#present[@]})); then
-  # Touches updated_at for each live closure (server-side, 10-minute debounce).
-  niks3 push --server-url "$NIKS3_SERVER_URL" "${present[@]}"
+  # `nix path-info --store <read-proxy>` only proves that narinfos are
+  # readable. The niks3 client does its own present/closure check; a path can
+  # have a narinfo in S3 but no live closure row (e.g. after a partial or
+  # failed push). Such a path is then resolved from the local store, where it
+  # does not exist, and the whole push aborts. Push one path at a time and
+  # queue any rejected path for the normal substitution + --verify-s3-integrity
+  # backfill instead.
+  for out in "${present[@]}"; do
+    if niks3 push --server-url "$NIKS3_SERVER_URL" "$out"; then
+      continue
+    fi
+    echo "::warning::no-op niks3 push rejected $out; queuing it for backfill"
+    missing+=("$out")
+  done
 fi
 
 backfill() {
