@@ -32,6 +32,10 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           permission-contents: write
           permission-pull-requests: write
+      - name: Checkout repository
+        # gh resolves the repository from the git remote; without a checkout
+        # every gh command fails with "not a git repository".
+        uses: actions/checkout@v7
       - name: Merge PR and verify dev run
         env:
           GH_TOKEN: ${{ steps.get-token.outputs.token }}
