@@ -28,6 +28,9 @@ jobs:
       NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
     outputs:
       packages: ${{ steps.select.outputs.packages }}
+      kernels: ${{ steps.select.outputs.kernels }}
+      zfs: ${{ steps.select.outputs.zfs }}
+      others: ${{ steps.select.outputs.others }}
       full_set: ${{ steps.select.outputs.full_set }}
     steps:
       - name: Checkout repository
@@ -56,39 +59,70 @@ jobs:
           COUNT="$(jq length <<<"$MATCH")"
           [[ "$COUNT" -gt 0 ]] || { echo "::error::no packages left to build"; exit 1; }
           echo "Building $COUNT packages: $MATCH"
-          echo "packages=$MATCH" >> "$GITHUB_OUTPUT"
+
+          # Partition the selection into build stages. The kernel builds are
+          # the long pole; zfs-cachyos-* need the kernel's dev output, so they
+          # run only after the kernels have been built and pushed.
+          KERNELS="$(jq -nc --argjson all "$MATCH" \
+            '[ $all[] | select(startswith("cachyos-kernel-")) ]')"
+          ZFS="$(jq -nc --argjson all "$MATCH" \
+            '[ $all[] | select(startswith("zfs-cachyos-")) ]')"
+          OTHERS="$(jq -nc --argjson all "$MATCH" \
+            '[ $all[] | select(((startswith("cachyos-kernel-") or startswith("zfs-cachyos-")) | not)) ]')"
+          # Selecting a zfs package implies its kernel. Without this, a manual
+          # subset run would let the zfs job rebuild the kernel itself, which
+          # is exactly what the staged pipeline avoids.
+          ZFS_KERNELS="$(jq -nc --argjson all "$MATCH" \
+            '[ $all[] | select(startswith("zfs-cachyos-")) | "cachyos-kernel-" + ltrimstr("zfs-cachyos-") ]')"
+          KERNELS="$(jq -cn --argjson kernels "$KERNELS" --argjson zfs "$ZFS_KERNELS" \
+            '$kernels + $zfs | unique')"
+          MISSING_STAGE="$(jq -rn --argjson all "$NAMES" --argjson kernels "$KERNELS" \
+            '[ $kernels[] | select(. as $p | ($all | index($p) | not)) ] | join(", ")')"
+          [[ -z "$MISSING_STAGE" ]] || { echo "::error::unknown kernel packages for zfs stage: $MISSING_STAGE"; exit 1; }
+
           # Whether this covers the whole package set — the release-branch
           # gate in push-release only promotes flake.locks verified by a
           # full-set run (push to dev, or a manual run without `packages`).
           if [[ -z "${SELECTED//[[:space:]]/}" ]]; then
-            echo "full_set=true" >> "$GITHUB_OUTPUT"
+            FULL_SET=true
           else
-            echo "full_set=false" >> "$GITHUB_OUTPUT"
+            FULL_SET=false
           fi
+          {
+            echo "packages=${MATCH}"
+            echo "kernels=${KERNELS}"
+            echo "zfs=${ZFS}"
+            echo "others=${OTHERS}"
+            echo "full_set=${FULL_SET}"
+          } >> "$GITHUB_OUTPUT"
 
-  build:
-    needs: matrix
-    # One runner per package: each gets its own 6h budget and does not
-    # compete with the kernel builds for the 4 shared cores anymore.
-    # Interrupted packages are lost individually; everything else is already
-    # in the caches (pushes happen while the runner is still alive), and
-    # "Re-run failed jobs" only retries the failed matrix entries.
+  build-kernels:
     name: ${{ matrix.package }}
+    needs: matrix
+    # Kernel builds are the long pole (3-5h of LTO on a 4-vCPU runner) and
+    # zfs-cachyos-* need the kernel's dev output. Build the kernels first so
+    # the zfs stage can substitute that output instead of rebuilding the same
+    # kernel on a second runner.
+    if: needs.matrix.outputs.kernels != '[]'
     runs-on: ubuntu-latest
-    timeout-minutes: 350
+    # GitHub-hosted jobs are hard-capped at 6h; use the full budget.
+    timeout-minutes: 360
     strategy:
       # All packages keep going despite failures.
       fail-fast: false
+      # One runner per kernel variant, but never more than three: additional
+      # variants would queue instead of multiplying the multi-hour builds.
+      max-parallel: 3
       matrix:
-        package: ${{ fromJSON(needs.matrix.outputs.packages) }}
-    env:
+        package: ${{ fromJSON(needs.matrix.outputs.kernels) }}
+    env: &build-env
       NIKS3_SERVER_URL: "https://nix-cache.ataraxiadev.com"
       NIX_CONFIG: "access-tokens = github.com=${{ github.token }}"
       # niks3 uploads go through nginx to Garage on s3.ataraxiadev.com. Go's
       # HTTP/2 client sporadically fails large parallel PUTs there with
       # PROTOCOL_ERROR; HTTP/1.1 is what S3 clients use in practice.
       GODEBUG: "http2client=0"
-    steps:
+    steps: &build-steps
       - name: Free disk space
         uses: jlumbroso/free-disk-space@v2
         with:
@@ -194,14 +228,85 @@ jobs:
             exit 1
           fi
           echo "::warning::only niks3 upload failures; publish-niks3 will backfill and verify"
+      - name: Ensure kernel dev output is available
+        # A package build only guarantees the requested top-level output:
+        # --skip-cached can skip a cached kernel `out` while its `dev` output
+        # is still missing. The zfs stage needs that dev output, so build it
+        # here (Cachix uploads it) instead of letting zfs rebuild the kernel.
+        if: >-
+          always() &&
+          startsWith(matrix.package, 'cachyos-kernel-') &&
+          needs.matrix.outputs.zfs != '[]'
+        env:
+          PACKAGE: ${{ matrix.package }}
+        run: |
+          set -euo pipefail
+          if [[ ! -f build.json ]]; then
+            echo "build.json is missing (evaluation failed?); nothing to ensure"
+            exit 0
+          fi
+          if jq -e '.results[] | select(.success != true and .type != "NIKS3")' build.json >/dev/null; then
+            echo "non-niks3 build failures present; skipping dev check"
+            exit 0
+          fi
+          SYS="$(nix eval --raw --impure --expr 'builtins.currentSystem')"
+          nix build --no-link --print-out-paths ".#packages.${SYS}.${PACKAGE}^dev"
+
+  build-others:
+    name: ${{ matrix.package }}
+    needs: matrix
+    # Light packages do not depend on the kernels and can run in parallel
+    # with the kernel stage.
+    if: needs.matrix.outputs.others != '[]'
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.matrix.outputs.others) }}
+    env: *build-env
+    steps: *build-steps
+
+  build-zfs:
+    name: ${{ matrix.package }}
+    needs: [matrix, build-kernels]
+    # zfs-cachyos-* depend on the kernel's dev output. Waiting for the kernel
+    # stage guarantees that output is already in Cachix/niks3, so this job
+    # only builds zfs itself (minutes) instead of duplicating a 3-5h kernel
+    # build under the same timeout. If a kernel failed, skip these jobs: a
+    # retry should rebuild the kernel first, not repeat the whole thing here.
+    if: >-
+      needs.matrix.result == 'success' &&
+      !cancelled() &&
+      needs.matrix.outputs.zfs != '[]' &&
+      (needs.build-kernels.result == 'success' || needs.build-kernels.result == 'skipped')
+    runs-on: ubuntu-latest
+    # Normally a module build takes minutes. A longer run means the kernel was
+    # not substituted and is being rebuilt; fail fast instead of burning the
+    # whole 6h budget.
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        package: ${{ fromJSON(needs.matrix.outputs.zfs) }}
+    env: *build-env
+    steps: *build-steps
 
   publish-niks3:
     name: "Publish and verify niks3"
-    needs: [matrix, build]
+    needs: [matrix, build-kernels, build-others, build-zfs]
     # The authoritative niks3 step: it runs even when every package was a
-    # cache hit (the matrix skipped building), backfills anything missing from
-    # Cachix, verifies full closures, and touches existing closures so their
-    # 45-day GC clock is refreshed.
+    # cache hit (all build stages skipped building), backfills anything
+    # missing from Cachix, verifies full closures, and touches existing
+    # closures so their 45-day GC clock is refreshed. A skipped build stage
+    # means no packages of that kind were selected; a failed or cancelled one
+    # means the closures may be incomplete, so do not publish then.
+    if: >-
+      always() &&
+      needs.matrix.result == 'success' &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-latest
     # Substituting the first few closures and verifying every path
     # is slower than a cache-hit run; keep some headroom.
@@ -243,17 +348,17 @@ jobs:
 
   push-release:
     name: "Push release branch"
-    needs: [matrix, build, publish-niks3, ci-success]
+    needs: [matrix, build-kernels, build-others, build-zfs, publish-niks3, ci-success]
     permissions:
       contents: write
     # Release = last flake.lock for which every package built successfully
     # *and* whose full closures are verified in niks3. A failed run must never
-    # advance the release branch. The gate only promotes locks verified by
-    # full-set runs: a push to dev (empty `packages` input, so the whole set
-    # builds), or the equivalent manual run (workflow_dispatch on dev,
-    # `packages` left empty).
+    # advance the release branch; ci-success below checks every build stage
+    # (skipped stages mean no packages of that kind were selected). The gate
+    # only promotes locks verified by full-set runs: a push to dev (empty
+    # `packages` input, so the whole set builds), or the equivalent manual run
+    # (workflow_dispatch on dev, `packages` left empty).
     if: >-
-      needs.build.result == 'success' &&
       needs.matrix.result == 'success' &&
       needs.publish-niks3.result == 'success' &&
       needs.ci-success.result == 'success' &&
@@ -271,8 +376,10 @@ jobs:
 
   ci-success:
     name: "CI success"
-    needs: [matrix, build, publish-niks3]
-    # Single status check for a future dev ruleset, if one is added.
+    needs: [matrix, build-kernels, build-others, build-zfs, publish-niks3]
+    # Single status check for a future dev ruleset, if one is added. Require
+    # this job (not the stage names): stages are implementation details and
+    # may be skipped for subset runs.
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -281,12 +388,16 @@ jobs:
         run: |
           set -euo pipefail
           [[ "${{ needs.matrix.result }}" == "success" ]]
-          [[ "${{ needs.build.result }}" == "success" ]]
+          # A skipped build stage means the selection contained no packages of
+          # that kind (e.g. a kernel-only retry); present stages must pass.
+          [[ "${{ needs.build-kernels.result }}" == "success" || "${{ needs.build-kernels.result }}" == "skipped" ]]
+          [[ "${{ needs.build-others.result }}" == "success" || "${{ needs.build-others.result }}" == "skipped" ]]
+          [[ "${{ needs.build-zfs.result }}" == "success" || "${{ needs.build-zfs.result }}" == "skipped" ]]
           [[ "${{ needs.publish-niks3.result }}" == "success" ]]
 
   notify:
     name: "Notify Telegram on failure"
-    needs: [matrix, build, publish-niks3, ci-success, push-release]
+    needs: [matrix, build-kernels, build-others, build-zfs, publish-niks3, ci-success, push-release]
     # Notify must never fail the job itself.
     if: failure()
     runs-on: ubuntu-latest
