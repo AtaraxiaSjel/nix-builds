@@ -81,11 +81,11 @@ jobs:
           # Reuse the same PR branch from previous runs if present
           git push --force origin "$BRANCH"
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          echo "branch=${BRANCH}" >> "$GITHUB_ENV"
+          echo "BRANCH=${BRANCH}" >> "$GITHUB_ENV"
           if [[ -n "${{ steps.tags.outputs.changed }}" ]]; then
-            echo "tag-note= (release tags: ${{ steps.tags.outputs.changed }})" >> "$GITHUB_ENV"
+            echo "TAG_NOTE= (release tags: ${{ steps.tags.outputs.changed }})" >> "$GITHUB_ENV"
           else
-            echo "tag-note=" >> "$GITHUB_ENV"
+            echo "TAG_NOTE=" >> "$GITHUB_ENV"
           fi
       - name: Create or update PR
         if: steps.push.outputs.changed == 'true'
