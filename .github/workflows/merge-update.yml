@@ -45,11 +45,14 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Qualify the branch with the owner: this repository is public, and
-          # a fork PR with the same branch name must not shadow ours.
+          # `gh pr list --head` does not support the owner:branch syntax that
+          # `gh pr create --head` accepts. List by branch and filter by the
+          # head repository owner so a fork PR cannot shadow ours.
           PR_NUM="$(GH_TOKEN="$GH_READ_TOKEN" gh pr list \
-            --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" --state open \
-            --json number --jq '.[0].number // empty')"
+            --head "$BRANCH" --state open \
+            --json number,headRepositoryOwner \
+            | jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" \
+                '[.[] | select(.headRepositoryOwner.login == $owner)][0].number // empty')"
           if [[ -z "$PR_NUM" ]]; then
             echo "::warning::no open PR for $BRANCH; nothing to merge"
             exit 0

@@ -91,10 +91,13 @@ jobs:
         if: steps.push.outputs.changed == 'true'
         run: |
           set -euo pipefail
-          # Qualify the head branch with the owner so a fork PR with the same
-          # branch name cannot shadow the bot's PR.
-          PR_NUM="$(gh pr list --head "${GITHUB_REPOSITORY_OWNER}:${BRANCH}" \
-            --state open --json number --jq '.[0].number // empty')"
+          # `gh pr list --head` does not support the owner:branch syntax that
+          # `gh pr create --head` accepts. List by branch and filter by the
+          # head repository owner so a fork PR cannot shadow the bot's PR.
+          PR_NUM="$(gh pr list --head "$BRANCH" \
+            --state open --json number,headRepositoryOwner \
+            | jq -r --arg owner "$GITHUB_REPOSITORY_OWNER" \
+                '[.[] | select(.headRepositoryOwner.login == $owner)][0].number // empty')"
           TITLE="chore(flake): bump inputs${TAG_NOTE}"
           BODY="Auto-generated flake.lock + release-tag bump. The build must pass before this PR is merged; merge-update.yml merges it only after a successful branch build, and the release branch is updated only after niks3 is verified on dev."
           if [[ -z "$PR_NUM" ]]; then
