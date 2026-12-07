@@ -11,7 +11,8 @@
 # The nixpkgs module contract is checked at evaluation time: changing the
 # arguments passed to `override`, dropping `extraPackages`, or no longer
 # calling `override` at all fails the build instead of silently losing PATH
-# entries.
+# entries. Hosts whose zfs is nixpkgs' own are left untouched: the stock
+# module already resolves to a cached derivation there.
 {
   config,
   lib,
@@ -25,6 +26,14 @@ let
     "extraPackages"
     "extraRuntimes"
   ];
+
+  # The podman derivation only changes with `config.boot.zfs.package`. When that
+  # is nixpkgs' own zfs, the stock module already resolves to the variant Hydra
+  # builds (nixos/tests/podman covers both), so the shim would only add a local
+  # wrapper and an extra failure surface. Keep the stock behaviour there.
+  shimNeeded =
+    (config.boot.supportedFilesystems.zfs or false)
+    && (toString config.boot.zfs.package) != (toString pkgs.zfs);
 
   wrapPodman =
     args:
@@ -79,7 +88,7 @@ let
       };
 in
 {
-  config = lib.mkIf config.virtualisation.podman.enable {
+  config = lib.mkIf (config.virtualisation.podman.enable && shimNeeded) {
     virtualisation.podman.package = pkgs.podman // {
       override = wrapPodman;
     };

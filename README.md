@@ -71,7 +71,9 @@ inputs.nix-builds.url = "github:ataraxiasjel/nix-builds?ref=release";
   every kernel or zfs bump would rebuild podman from source; the shim diverts
   those PATH entries into a trivial wrapper instead. It fails evaluation if
   the podman module contract changes (`override` arguments, `extraPackages`,
-  zfs injection), rather than silently dropping PATH entries.
+  zfs injection), rather than silently dropping PATH entries. Hosts with zfs
+  from nixpkgs are left on the stock behaviour, where the podman variant is
+  already cached.
 
   ```nix
   {
