@@ -261,9 +261,10 @@
             ;
         };
       };
-      # Expose modules from inputs.
+      # Expose NixOS modules (from inputs and this repository).
       nixosModules = {
         cadence = cadence.nixosModules.default;
+        podman-zfs-shim = ./nixos/podman-zfs-shim.nix;
       };
       homeManagerModules = {
         cadence = cadence.homeManagerModules.default;

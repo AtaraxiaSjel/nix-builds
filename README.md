@@ -63,6 +63,22 @@ inputs.nix-builds.url = "github:ataraxiasjel/nix-builds?ref=release";
 }
 ```
 
+## NixOS modules
+
+- `nixosModules.podman-zfs-shim` — keeps `virtualisation.podman` on the podman
+  derivation served by cache.nixos.org. The upstream module bakes
+  `config.boot.zfs.package` into `podman.override`, so with zfs from this repo
+  every kernel or zfs bump would rebuild podman from source; the shim diverts
+  those PATH entries into a trivial wrapper instead. It fails evaluation if
+  the podman module contract changes (`override` arguments, `extraPackages`,
+  zfs injection), rather than silently dropping PATH entries.
+
+  ```nix
+  {
+    imports = [ inputs.nix-builds.nixosModules.podman-zfs-shim ];
+  }
+  ```
+
 ## nixpkgs pinning
 
 `nixpkgs` points at `nixpkgs-unstable`. `determinate-nix` (nix-src) is the one exception: it keeps its own nixpkgs, because nix only builds against its own nixpkgs
