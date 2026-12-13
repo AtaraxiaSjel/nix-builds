@@ -6,11 +6,11 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     freesmlauncher = {
-      url = "github:FreesmTeam/FreesmLauncher?ref=2.3.2";
+      url = "github:FreesmTeam/FreesmLauncher?ref=3.0.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     determinate-nix = {
-      url = "github:DeterminateSystems/nix-src?ref=v3.24.5";
+      url = "github:DeterminateSystems/nix-src?ref=v3.25.0";
       inputs.nixpkgs-regression.url = "github:nix-systems/empty";
       inputs.nixpkgs-23-11.url = "github:nix-systems/empty";
       inputs.flake-parts.url = "github:nix-systems/empty";
