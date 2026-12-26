@@ -55,7 +55,7 @@ inputs.nix-builds.url = "github:ataraxiasjel/nix-builds?ref=release";
 
   # CachyOS kernel (LTO) with its out-of-tree module set; the sets include
   # the CachyOS zfs fork as `zfs_cachyos`.
-  boot.kernelPackages = pkgs.cachyosKernels.linuxPackages-cachyos-latest-lto-zen4;
+  boot.kernelPackages = pkgs.cachyosKernels.linuxPackages-cachyos-latest-lto-zen5;
   boot.zfs.package = config.boot.kernelPackages.zfs_cachyos;
 
   environment.systemPackages = [ pkgs.determinate-nix ];

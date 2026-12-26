@@ -142,20 +142,23 @@
               {
                 bbr3 = true;
               };
-          cachyos-kernel-zen4 = nix-cachyos-kernel.packages.${system}.linux-cachyos-latest-lto-zen4.override {
-            bbr3 = true;
-            postPatch = ''
-              substituteInPlace arch/x86/kernel/umip.c --replace-fail \
-                "u16 dummy_limit = 0;" "u16 dummy_limit = 0x7F;"
-            '';
-          };
+          cachyos-kernel-zen5 =
+            nix-cachyos-kernel.packages.${system}.linux-cachyos-latest-lto-zen4.override
+              {
+                pname = "linux-cachyos-latest-lto-zen5";
+                # Upstream lacks a zen5 variant. Keep the zen4 Kconfig and
+                # append -march=znver5 last via KCFLAGS, overriding the
+                # -march=znver4 added by arch/x86/Makefile.
+                extraMakeFlags = [ "KCFLAGS=-march=znver5" ];
+                bbr3 = true;
+              };
 
           # The kernel together with its out-of-tree module set.
           # `kernelModuleLLVMOverride` fixes the compilation of some
           # out-of-tree modules with Clang+LTO kernels.
           kernelPackages-server = kernelPackages built.cachyos-kernel-server;
           kernelPackages-x86_64-v3 = kernelPackages built.cachyos-kernel-x86_64-v3;
-          kernelPackages-zen4 = kernelPackages built.cachyos-kernel-zen4;
+          kernelPackages-zen5 = kernelPackages built.cachyos-kernel-zen5;
 
           # CachyOS's zfs fork built as a module against each kernel. These
           # are the derivations exposed by the module sets as
@@ -163,7 +166,7 @@
           # packages so CI pre-builds them.
           zfs-cachyos-server = built.kernelPackages-server.zfs_cachyos;
           zfs-cachyos-x86_64-v3 = built.kernelPackages-x86_64-v3.zfs_cachyos;
-          zfs-cachyos-zen4 = built.kernelPackages-zen4.zfs_cachyos;
+          zfs-cachyos-zen5 = built.kernelPackages-zen5.zfs_cachyos;
 
           inherit (cadence.packages.${system}) cadence;
           quadpin = quadpin.packages.${system}.quadpin.overrideAttrs (oa: {
@@ -200,7 +203,7 @@
             arkivist
             cachyos-kernel-server
             cachyos-kernel-x86_64-v3
-            cachyos-kernel-zen4
+            cachyos-kernel-zen5
             cadence
             determinate-nix
             freesmlauncher
@@ -208,7 +211,7 @@
             quadpin
             zfs-cachyos-server
             zfs-cachyos-x86_64-v3
-            zfs-cachyos-zen4
+            zfs-cachyos-zen5
             ;
         };
 
@@ -218,10 +221,10 @@
           cachyosKernels = {
             linux-cachyos-server-lto = built.cachyos-kernel-server;
             linux-cachyos-latest-lto-x86_64-v3 = built.cachyos-kernel-x86_64-v3;
-            linux-cachyos-latest-lto-zen4 = built.cachyos-kernel-zen4;
+            linux-cachyos-latest-lto-zen5 = built.cachyos-kernel-zen5;
             linuxPackages-cachyos-server-lto = built.kernelPackages-server;
             linuxPackages-cachyos-latest-lto-x86_64-v3 = built.kernelPackages-x86_64-v3;
-            linuxPackages-cachyos-latest-lto-zen4 = built.kernelPackages-zen4;
+            linuxPackages-cachyos-latest-lto-zen5 = built.kernelPackages-zen5;
           };
         };
       in
@@ -257,7 +260,7 @@
             quadpin
             zfs-cachyos-server
             zfs-cachyos-x86_64-v3
-            zfs-cachyos-zen4
+            zfs-cachyos-zen5
             ;
         };
       };
