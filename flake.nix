@@ -130,11 +130,12 @@
         ];
 
         built = {
-          # Oldest cpu i care about
+          # Oldest CPU I care about: Ivy Bridge. Upstream has no ivybridge
+          # processorOpt, so keep the x86-64-v2 Kconfig and append
+          # -march=ivybridge last via KCFLAGS.
           cachyos-kernel-server = nix-cachyos-kernel.packages.${system}.linux-cachyos-server-lto.override {
-            # TODO: find how to change to ivybridge
             processorOpt = "x86_64-v2";
-            # processorOpt = "ivybridge";
+            extraMakeFlags = [ "KCFLAGS=-march=ivybridge" ];
             bbr3 = true;
           };
           cachyos-kernel-x86_64-v3 =
