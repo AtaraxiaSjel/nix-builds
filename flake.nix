@@ -6,7 +6,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     freesmlauncher = {
-      url = "github:FreesmTeam/FreesmLauncher?ref=3.0.0";
+      url = "github:FreesmTeam/FreesmLauncher?ref=3.1.0";
       inputs.nixpkgs.follows = "nixpkgs";
     };
     determinate-nix = {
